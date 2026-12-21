@@ -46,7 +46,7 @@ async function rows(table,cols,order){
 }
 async function refresh(){
  const [w,h,q]=await Promise.all([rows('vocabulary','*','word'),rows('answer_history','vocabulary_id,result,answered_at,response_time_ms','id'),data(db.from('quiz_sessions').select('*').eq('user_id',uid).eq('is_completed',false).order('started_at',{ascending:false}).limit(1))])
- words=w.filter(x=>x.is_active);stats={};session=q[0]
+ words=w.filter(x=>x.is_active);stats={};session=q.find(s=>s.questions.every(v=>words.some(x=>x.id===v.id)&&(!v.opts||v.opts.every(o=>words.some(x=>x.meaning===o)))))
  h.sort((a,b)=>a.answered_at.localeCompare(b.answered_at)).forEach(record)
  home()
 }
@@ -65,6 +65,7 @@ function parse(text,name){
  for(let line of text.split(/\r?\n/)){
  if(!line.trim()||line.startsWith('#'))continue
  let a=line.split('\t').map(x=>x.trim()),[word,meaning,pronunciation='',example='',translation='']=a.length>=7?[a[0],...a.slice(3,7)]:a
+ if(!meaning&&a[1]&&a.slice(2).every(x=>!x))meaning=a[1]
  if(!word||!meaning){skip++;continue}
  let key=word.toLowerCase();if(map.has(key))dup++
  map.set(key,{word,meaning,pronunciation,example,translation,source_name:name})
@@ -72,18 +73,40 @@ function parse(text,name){
  return {map,skip,dup}
 }
 function upload(){
- app.innerHTML='<section><h2>단어장 가져오기</h2><p>탭으로 구분된 Anki TXT 파일을 선택하세요. 기존 단어의 기록과 이번 파일에 없는 단어는 유지됩니다.</p><input id="file" type="file" accept=".txt"><div id="preview"></div></section>'
+ app.innerHTML='<section><h2>단어장 가져오기</h2><p>전체 목록을 교체하려면 파일 선택 후 ‘이 파일과 맞추기’를 누르세요. 빠진 단어는 학습 목록에서 제외하고 기록은 보관합니다.</p><input id="file" type="file" accept=".txt"><div id="preview"></div></section>'
  $('file').onchange=()=>run(async()=>{
+ $('preview').innerHTML=''
  let file=$('file').files[0];if(!file)return
- let {map,skip,dup}=parse(await file.text(),file.name),old=new Map(words.map(w=>[w.word_key,w])),list=[...map.values()],fresh=list.filter(w=>!old.has(w.word.toLowerCase()))
- $('preview').innerHTML='<p>신규 '+fresh.length+' · 기존 '+(list.length-fresh.length)+' · 파일 내 중복 '+dup+' · 제외 '+skip+'</p>'+list.slice(0,3).map(w=>'<article>'+esc(w.word)+' — '+esc(w.meaning)+'</article>').join('')+'<label><input style="width:auto" type="checkbox" id="update"> 기존 단어의 뜻과 예문도 갱신</label><button id="save" class="main opt">등록하기</button>'
- $('save').onclick=()=>run(async()=>{
- let items=$('update').checked?list:fresh
- if(!items.length)return message('추가할 단어가 없습니다.')
- for(let x of items){let w=old.get(x.word.toLowerCase());if(w)for(let k of ['pronunciation','example','translation'])x[k]||=w[k]}
- await data(db.from('vocabulary').upsert(items.map(x=>({...x,user_id:uid})),{onConflict:'user_id,word_key'}))
- await refresh();message(items.length+'개 등록 완료')
+ let raw=await file.text()
+ if(raw.includes('�'))throw Error('UTF-8 파일을 선택하세요.')
+ let {map,skip,dup}=parse(raw,file.name),list=[...map.values()]
+ if(!list.length)return message('읽을 수 있는 단어가 없습니다.',true)
+ let current=await rows('vocabulary','*','word'),old=new Map(current.map(w=>[w.word_key,w]))
+ let fresh=list.filter(w=>!old.get(w.word.toLowerCase())?.is_active),removed=current.filter(w=>w.is_active&&!map.has(w.word_key))
+ $('preview').innerHTML='<p>파일 '+list.length+'개 · 추가 또는 복원 '+fresh.length+' · 유지 '+(list.length-fresh.length)+' · 중복 '+dup+' · 읽기 실패 '+skip+'</p><details><summary>추가 또는 복원할 단어</summary>'+esc(fresh.map(w=>w.word).join(', '))+'</details><details open><summary>파일과 맞출 때 제외할 단어 '+removed.length+'개</summary>'+esc(removed.map(w=>w.word).join(', '))+'</details><button id="sync" class="main opt">이 파일과 맞추기</button><small>기존 뜻과 예문도 갱신하고 진행 중인 회차를 종료합니다. 이전 응답은 보존됩니다.</small><hr><label><input style="width:auto" type="checkbox" id="update"> 기존 뜻과 예문 갱신</label><button id="save" class="opt">누락 단어 유지하고 추가만 하기</button>'
+ $('sync').disabled=!!(skip||dup)
+ if(skip||dup)message('중복 또는 읽기 실패 항목을 정리해야 전체 교체가 가능합니다.',true)
+ async function apply(sync){
+ if(sync&&!confirm('추가·복원 '+fresh.length+'개 / 제외 '+removed.length+'개 / 최종 '+list.length+'개로 맞출까요? 현재 회차는 종료되며 학습 기록은 유지됩니다.'))return
+ let items=sync||$('update').checked?list:fresh
+ let payload=items.map(x=>{
+ let w=old.get(x.word.toLowerCase()),r={...x,user_id:uid,is_active:true}
+ if(w)for(let k of ['pronunciation','example','translation'])r[k]||=w[k]||''
+ return r
  })
+ if(sync)for(let w of removed){
+ let {word,meaning,pronunciation,example,translation,source_name}=w
+ payload.push({word,meaning,pronunciation,example,translation,source_name,user_id:uid,is_active:false})
+ }
+ if(!payload.length)return message('추가할 단어가 없습니다.')
+ await data(db.from('vocabulary').upsert(payload,{onConflict:'user_id,word_key'}))
+ if(sync)await data(db.from('quiz_sessions').update({is_completed:true,completed_at:new Date().toISOString()}).eq('user_id',uid).eq('is_completed',false))
+ await refresh()
+ if(sync&&(words.length!==map.size||words.some(w=>!map.has(w.word_key))))return message('서버 목록과 파일이 다릅니다. 기록 갱신 후 다시 확인하세요.',true)
+ message('등록 완료 · 현재 '+words.length+'개')
+ }
+ $('sync').onclick=()=>run(()=>apply(true))
+ $('save').onclick=()=>run(()=>apply(false))
  })
 }
 function catalog(){
